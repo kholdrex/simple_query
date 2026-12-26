@@ -10,6 +10,11 @@ module SimpleQuery
       @aggregations = []
     end
 
+    def initialize_copy(source)
+      super
+      @aggregations = @aggregations.dup
+    end
+
     def count(column = nil, alias_name: nil)
       column_expr = column ? resolve_column(column) : "*"
       alias_name ||= column ? "count_#{sanitize_alias(column)}" : "count"

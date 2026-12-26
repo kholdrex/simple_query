@@ -586,58 +586,208 @@ RSpec.describe SimpleQuery::Builder do
   end
 
   describe "query caching" do
-    it "caches the SQL query" do
-      expect(query_object.instance_variable_get(:@query_cache)).to be_empty
+    it "compiles the SQL once per builder" do
+      builder = query_object.select(:name).where(active: true)
+      first_sql = builder.send(:cached_sql)
 
-      query_object.select(:name).where(active: true)
-      first_sql = query_object.send(:cached_sql)
-
-      expect(query_object.instance_variable_get(:@query_cache)).not_to be_empty
-      expect(query_object.send(:cached_sql)).to eq(first_sql)
+      expect(builder).not_to receive(:build_query)
+      expect(builder.send(:cached_sql)).to eq(first_sql)
     end
 
-    it "reuses cached SQL for identical queries" do
-      query_object.select(:name).where(active: true)
-      first_sql = query_object.send(:cached_sql)
+    it "compiles new SQL for a chained builder" do
+      builder = query_object.select(:name).where(active: true)
+      first_sql = builder.send(:cached_sql)
 
-      expect(query_object).not_to receive(:build_query)
-      second_sql = query_object.send(:cached_sql)
+      expect(builder.where(admin: false).send(:cached_sql)).not_to eq(first_sql)
+      expect(builder.send(:cached_sql)).to eq(first_sql)
+    end
+  end
 
-      expect(second_sql).to eq(first_sql)
+  describe "immutability" do
+    it "returns a new builder from every chained method" do
+      builder = User.simple_query
+
+      expect(builder.where(active: true)).not_to equal(builder)
+      expect(builder.select(:name)).not_to equal(builder)
+      expect(builder.map_to(MyUserReadModel)).not_to equal(builder)
+      expect(builder.admins).not_to equal(builder)
+
+      User.simple_scope(:unchanged) { self }
+      expect(builder.unchanged).not_to equal(builder)
+    ensure
+      User._simple_scopes.delete(:unchanged)
     end
 
-    it "clears cache when query is modified" do
-      query_object.select(:name).where(active: true)
-      first_sql = query_object.send(:cached_sql)
+    it "lets two queries branch from one base without sharing conditions" do
+      base = User.simple_query.select(:name)
+      admins = base.where(admin: true)
+      members = base.where(admin: false)
 
-      query_object.where(admin: false)
-
-      expect(query_object.instance_variable_get(:@query_cache)).to be_empty
-      expect(query_object.send(:cached_sql)).not_to eq(first_sql)
+      expect(admins.execute.map(&:name)).to eq(["Jane Doe"])
+      expect(members.execute.map(&:name)).to eq(["John Smith"])
+      expect(base.execute.map(&:name)).to contain_exactly("Jane Doe", "John Smith")
     end
 
-    it "generates different cache keys for different where conditions" do
-      query1 = described_class.new(User).where(active: true)
-      query2 = described_class.new(User).where(admin: false)
+    it "leaves the base builder unchanged after each kind of chained call" do
+      base = User.simple_query.select(:name).where(active: true)
+      sql = User.simple_query.select(:name).where(active: true).send(:cached_sql)
 
-      query1.send(:cached_sql)
-      query2.send(:cached_sql)
+      base.select(:email)
+      base.where(admin: true)
+      base.join(:users, :companies, foreign_key: :user_id, primary_key: :id)
+      base.order(name: :desc)
+      base.limit(1)
+      base.offset(1)
+      base.distinct
+      base.group(:name)
+      base.having(["COUNT(*) > ?", 1])
+      base.count
+      base.stats(:status)
+      base.custom_aggregation("MAX(users.id)", "max_id")
+      base.map_to(MyUserReadModel)
 
-      cache1 = query1.instance_variable_get(:@query_cache)
-      cache2 = query2.instance_variable_get(:@query_cache)
-
-      expect(cache1.keys).not_to eq(cache2.keys)
+      expect(base.send(:cached_sql)).to eq(sql)
+      expect(base.execute.first).to be_a(Struct)
+      expect(base.execute.first.members).to eq([:name])
     end
 
-    it "maintains separate caches for different query objects" do
-      query1 = described_class.new(User).where(active: true)
-      query2 = described_class.new(User).where(active: true)
+    it "does not change the base builder when a scope is applied" do
+      base = User.simple_query.select(:name)
+      base.admins
 
-      sql1 = query1.send(:cached_sql)
-      sql2 = query2.send(:cached_sql)
+      expect(base.execute.size).to eq(2)
+      expect(base.admins.execute.map(&:name)).to eq(["Jane Doe"])
+    end
 
-      expect(sql1).to eq(sql2)
-      expect(query1.instance_variable_get(:@query_cache)).not_to equal(query2.instance_variable_get(:@query_cache))
+    it "uses the value a scope body returns, like an ActiveRecord scope" do
+      User.simple_scope(:active_admins) { where(active: true).where(admin: true) }
+      User.simple_scope(:maybe_admins) { |only_admins| where(admin: true) if only_admins }
+
+      expect(User.simple_query.select(:name).active_admins.execute.map(&:name)).to eq(["Jane Doe"])
+      expect(User.simple_query.select(:name).maybe_admins(false).execute.size).to eq(2)
+      expect(User.simple_query.select(:name).maybe_admins(true).execute.map(&:name)).to eq(["Jane Doe"])
+    ensure
+      User._simple_scopes.delete(:active_admins)
+      User._simple_scopes.delete(:maybe_admins)
+    end
+  end
+
+  describe "type casting" do
+    let(:jane) { User.find_by(name: "Jane Doe") }
+
+    it "casts selected columns to the same values as pluck" do
+      columns = [:id, :active, :admin, :status, :date_of_birth]
+      jane.update_columns(date_of_birth: Date.new(1990, 5, 17))
+
+      row = User.simple_query.select(*columns).where(id: jane.id).execute.first
+
+      expect(row.to_a).to eq(User.where(id: jane.id).pluck(*columns).first)
+      expect(row.active).to be(true)
+      expect(row.date_of_birth).to eq(Date.new(1990, 5, 17))
+    end
+
+    it "casts decimal columns like ActiveRecord does" do
+      row = Company.simple_query.select(:annual_revenue).where(name: "TechCorp").execute.first
+      expected = Company.where(name: "TechCorp").pick(:annual_revenue)
+
+      expect(row.annual_revenue).to eq(BigDecimal("1000000"))
+      expect(row.annual_revenue.class).to eq(expected.class)
+    end
+
+    it "casts every column of a star select" do
+      row = User.simple_query.where(id: jane.id).execute.first
+
+      expect(row.active).to be(true)
+      expect(row.admin).to be(true)
+      expect(row.id).to eq(jane.id)
+    end
+
+    it "casts a joined column with its own model's type" do
+      row = User.simple_query
+                .select(Project.arel_table[:status])
+                .join(:users, :companies, foreign_key: :user_id, primary_key: :id)
+                .join(:companies, :projects, foreign_key: :company_id, primary_key: :id)
+                .where(id: jane.id)
+                .execute
+                .first
+
+      expect(row.status).to eq("active")
+    end
+
+    it "streams from a model whose schema is not loaded yet",
+       if: ActiveRecord::Base.connection.adapter_name.match?(/postg|mysql/i) do
+      User.connection.schema_cache.clear!
+      model = Class.new(ActiveRecord::Base) do
+        self.table_name = "users"
+        include SimpleQuery
+      end
+
+      streamed = []
+      model.simple_query.select(:active).where(["id = ?", jane.id]).stream_each { |row| streamed << row.active }
+
+      expect(streamed).to eq([true])
+    end
+
+    it "casts aliased SQL selects that match a model attribute by name" do
+      row = User.simple_query.select("users.active AS active").where(id: jane.id).execute.first
+
+      expect(row.active).to be(true)
+    end
+
+    it "casts values for read models and lazy execution" do
+      read_model = Class.new(SimpleQuery::ReadModel) do
+        attribute :enabled, column: :active
+      end
+
+      lazy_row = User.simple_query.select(:active).where(id: jane.id).lazy_execute.first
+      mapped = User.simple_query.select(:active).where(id: jane.id).map_to(read_model).execute.first
+
+      expect(lazy_row.active).to be(true)
+      expect(mapped.enabled).to be(true)
+    end
+
+    it "maps the last of several same-named columns to a read model, as in 0.6" do
+      row = User.simple_query
+                .select("users.id AS id", "users.name AS name", "999 AS id")
+                .where(id: jane.id)
+                .map_to(MyUserReadModel)
+                .execute
+                .first
+
+      expect(row.identifier).to eq(999)
+    end
+
+    it "keeps numeric aggregate results numeric" do
+      row = Company.simple_query
+                   .count(alias_name: "company_count")
+                   .sum(:annual_revenue, alias_name: "total")
+                   .execute
+                   .first
+
+      expect(row.company_count).to eq(2)
+      expect(row.total.to_d).to eq(BigDecimal("1500000"))
+    end
+
+    it "streams the same values as execute", if: ActiveRecord::Base.connection.adapter_name.match?(/postg|mysql/i) do
+      jane.update_columns(date_of_birth: Date.new(1990, 5, 17))
+      users = User.simple_query.select(:id, :active, :admin, :status, :date_of_birth).where(id: jane.id)
+      companies = Company.simple_query.where(name: "TechCorp")
+
+      streamed_users = []
+      users.stream_each { |row| streamed_users << row.to_a }
+      streamed_companies = []
+      companies.stream_each { |row| streamed_companies << row.to_a }
+
+      expect(streamed_users).to eq(users.execute.map(&:to_a))
+      expect(streamed_users.first[1]).to be(true)
+
+      birthdays = User.simple_query.min(:date_of_birth, alias_name: "first_birthday")
+      streamed_birthdays = []
+      birthdays.stream_each { |row| streamed_birthdays << row.first_birthday }
+      expect(streamed_birthdays).to eq([Date.new(1990, 5, 17)])
+      expect(birthdays.execute.map(&:first_birthday)).to eq(streamed_birthdays)
+      expect(streamed_companies).to eq(companies.execute.map(&:to_a))
+      expect(companies.execute.first.annual_revenue).to eq(BigDecimal("1000000"))
     end
   end
 
@@ -751,7 +901,8 @@ RSpec.describe SimpleQuery::Builder do
       User.simple_scope(:returns_nil) { nil }
       builder = User.simple_query
 
-      expect(builder.returns_nil).to equal(builder)
+      expect(builder.returns_nil).not_to equal(builder)
+      expect(builder.returns_nil.send(:cached_sql)).to eq(builder.send(:cached_sql))
     ensure
       User._simple_scopes.delete(:returns_nil)
     end
@@ -760,7 +911,8 @@ RSpec.describe SimpleQuery::Builder do
       User.simple_scope(:returns_value) { "ignored" }
       builder = User.simple_query
 
-      expect(builder.returns_value).to equal(builder)
+      expect(builder.returns_value).not_to equal(builder)
+      expect(builder.returns_value.send(:cached_sql)).to eq(builder.send(:cached_sql))
     ensure
       User._simple_scopes.delete(:returns_value)
     end
@@ -860,11 +1012,12 @@ RSpec.describe SimpleQuery::Builder do
 
   describe "#bulk_update" do
     it "updates matching rows with the given columns" do
-      query_object.where(active: true)
-      query_object.bulk_update(set: { status: 9 })
+      inactive = User.create!(name: "Inactive", email: "inactive@example.com", active: false, status: 3)
 
-      updated_count = User.where(status: 9).count
-      expect(updated_count).to eq(2)
+      query_object.where(active: true).bulk_update(set: { status: 9 })
+
+      expect(User.where(status: 9).count).to eq(2)
+      expect(inactive.reload.status).to eq(3)
     end
 
     it "raises an error if the set hash includes non existing columns" do

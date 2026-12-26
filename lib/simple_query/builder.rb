@@ -5,6 +5,8 @@ module SimpleQuery
     include SimpleQuery::Stream::PostgresStream
     include SimpleQuery::Stream::MysqlStream
 
+    PLAIN_STRING_TYPES = [ActiveModel::Type::String, ActiveModel::Type::ImmutableString].freeze
+
     attr_reader :model, :arel_table
 
     def initialize(source)
@@ -20,28 +22,35 @@ module SimpleQuery
       @distinct_flag = DistinctClause.new
       @aggregations = AggregationClause.new(@arel_table, @model)
 
-      @query_cache = {}
-      @query_built = false
       @read_model_class = nil
       @result_structs = {}
     end
 
+    def initialize_copy(source)
+      super
+      @selects = @selects.dup
+      @wheres = @wheres.dup
+      @joins = @joins.dup
+      @group_having = @group_having.dup
+      @orders = @orders.dup
+      @limits = @limits.dup
+      @distinct_flag = @distinct_flag.dup
+      @aggregations = @aggregations.dup
+      @build_query = nil
+      @cached_sql = nil
+      @result_structs = {}
+    end
+
     def select(*fields)
-      @selects.concat(fields.map { |field| parse_select_field(field) })
-      reset_query
-      self
+      spawn { @selects.concat(fields.map { |field| parse_select_field(field) }) }
     end
 
     def where(condition)
-      @wheres.add(condition)
-      reset_query
-      self
+      spawn { @wheres.add(condition) }
     end
 
     def join(table1, table2, foreign_key:, primary_key:, type: :inner)
-      @joins.add(table1, table2, foreign_key: foreign_key, primary_key: primary_key, join_type: type)
-      reset_query
-      self
+      spawn { @joins.add(table1, table2, foreign_key: foreign_key, primary_key: primary_key, join_type: type) }
     end
 
     def left_join(table1, table2, foreign_key:, primary_key:)
@@ -57,94 +66,64 @@ module SimpleQuery
     end
 
     def order(order_conditions)
-      @orders.add(order_conditions)
-      reset_query
-      self
+      spawn { @orders.add(order_conditions) }
     end
 
     def limit(number)
-      @limits.with_limit(number)
-      reset_query
-      self
+      spawn { @limits.with_limit(number) }
     end
 
     def offset(number)
-      @limits.with_offset(number)
-      reset_query
-      self
+      spawn { @limits.with_offset(number) }
     end
 
     def distinct
-      @distinct_flag.set_distinct
-      reset_query
-      self
+      spawn { @distinct_flag.set_distinct }
     end
 
     def group(*fields)
-      @group_having.add_group(*fields)
-      reset_query
-      self
+      spawn { @group_having.add_group(*fields) }
     end
 
     def having(condition)
-      @group_having.add_having(condition)
-      reset_query
-      self
+      spawn { @group_having.add_having(condition) }
     end
 
     # Aggregation methods
     def count(column = nil, alias_name: nil)
-      @aggregations.count(column, alias_name: alias_name)
-      reset_query
-      self
+      spawn { @aggregations.count(column, alias_name: alias_name) }
     end
 
     def sum(column, alias_name: nil)
-      @aggregations.sum(column, alias_name: alias_name)
-      reset_query
-      self
+      spawn { @aggregations.sum(column, alias_name: alias_name) }
     end
 
     def avg(column, alias_name: nil)
-      @aggregations.avg(column, alias_name: alias_name)
-      reset_query
-      self
+      spawn { @aggregations.avg(column, alias_name: alias_name) }
     end
 
     def min(column, alias_name: nil)
-      @aggregations.min(column, alias_name: alias_name)
-      reset_query
-      self
+      spawn { @aggregations.min(column, alias_name: alias_name) }
     end
 
     def max(column, alias_name: nil)
-      @aggregations.max(column, alias_name: alias_name)
-      reset_query
-      self
+      spawn { @aggregations.max(column, alias_name: alias_name) }
     end
 
     def variance(column, alias_name: nil)
-      @aggregations.variance(column, alias_name: alias_name)
-      reset_query
-      self
+      spawn { @aggregations.variance(column, alias_name: alias_name) }
     end
 
     def stddev(column, alias_name: nil)
-      @aggregations.stddev(column, alias_name: alias_name)
-      reset_query
-      self
+      spawn { @aggregations.stddev(column, alias_name: alias_name) }
     end
 
     def group_concat(column, separator: ",", alias_name: nil)
-      @aggregations.group_concat(column, separator: separator, alias_name: alias_name)
-      reset_query
-      self
+      spawn { @aggregations.group_concat(column, separator: separator, alias_name: alias_name) }
     end
 
     def custom_aggregation(expression, alias_name)
-      @aggregations.custom(expression, alias_name)
-      reset_query
-      self
+      spawn { @aggregations.custom(expression, alias_name) }
     end
 
     # Convenience methods for common aggregation patterns
@@ -155,11 +134,10 @@ module SimpleQuery
     def stats(column, alias_prefix: nil)
       prefix = alias_prefix || column.to_s
       count(alias_name: "#{prefix}_count")
-      sum(column, alias_name: "#{prefix}_sum")
-      avg(column, alias_name: "#{prefix}_avg")
-      min(column, alias_name: "#{prefix}_min")
-      max(column, alias_name: "#{prefix}_max")
-      self
+        .sum(column, alias_name: "#{prefix}_sum")
+        .avg(column, alias_name: "#{prefix}_avg")
+        .min(column, alias_name: "#{prefix}_min")
+        .max(column, alias_name: "#{prefix}_max")
     end
 
     # Method to get first/top record by column
@@ -186,9 +164,7 @@ module SimpleQuery
     end
 
     def map_to(klass)
-      @read_model_class = klass
-      reset_query
-      self
+      spawn { @read_model_class = klass }
     end
 
     def bulk_update(set:)
@@ -224,42 +200,30 @@ module SimpleQuery
 
     def execute
       records = connection.select_all(cached_sql)
-      build_result_objects_from_rows(records)
+      records.rows.map(&record_builder(records.columns, records.column_types))
     end
 
     def lazy_execute
       Enumerator.new do |yielder|
         records = connection.select_all(cached_sql)
-        if @read_model_class
-          build_read_models_enumerator(records, yielder)
-        else
-          struct = result_struct(records.columns)
-          records.rows.each do |row_array|
-            yielder << struct.new(*row_array)
-          end
-        end
+        build = record_builder(records.columns, records.column_types)
+        records.rows.each { |row| yielder << build.call(row) }
       end
     end
 
     def build_query
-      return @query if @query_built
-
-      @query = Arel::SelectManager.new(Arel::Table.engine)
-      @query.from(@arel_table)
-
-      # Combine regular selects with aggregations
-      all_selects = build_select_expressions
-      @query.project(*all_selects)
-
-      apply_distinct
-      apply_where_conditions
-      apply_joins
-      apply_group_and_having
-      apply_order_conditions
-      apply_limit_and_offset
-
-      @query_built = true
-      @query
+      @build_query ||= begin
+        query = Arel::SelectManager.new(Arel::Table.engine)
+        query.from(@arel_table)
+        query.project(*build_select_expressions)
+        @distinct_flag.apply_to(query)
+        condition = @wheres.to_arel
+        query.where(condition) if condition
+        @joins.apply_to(query)
+        @group_having.apply_to(query)
+        @orders.apply_to(query)
+        @limits.apply_to(query)
+      end
     end
 
     private
@@ -306,93 +270,84 @@ module SimpleQuery
       connection.unprepared_statement { connection.to_sql(arel) }
     end
 
-    def reset_query
-      @query_built = false
-      @query_cache.clear
+    # Chained methods return a modified copy, so a builder can be shared and branched like a relation.
+    def spawn(&block)
+      copy = dup
+      copy.instance_exec(&block)
+      copy
     end
 
     def cached_sql
-      key = [
-        @selects,
-        @wheres.conditions,
-        @joins.joins,
-        @group_having.group_fields,
-        @group_having.having_conditions,
-        @orders.orders,
-        @limits.limit_value,
-        @limits.offset_value,
-        @distinct_flag.use_distinct?,
-        @aggregations.aggregations
-      ]
-
-      @query_cache[key] ||= compile_sql(build_query)
+      @cached_sql ||= compile_sql(build_query)
     end
 
-    def build_result_objects_from_rows(records)
+    # Returns a callable that turns one row array into a result object. Types and the result class are
+    # resolved once per result set, so each row only pays for the casts it needs.
+    def record_builder(columns, column_types = {})
+      types = result_types(columns, column_types)
+      cast_indexes = types.each_index.reject { |i| passthrough_type?(types[i]) }
       if @read_model_class
-        build_read_models_from_arrays(records)
+        read_model_builder(columns, types, cast_indexes)
       else
-        struct = result_struct(records.columns)
-        records.rows.map { |row_array| struct.new(*row_array) }
+        struct = result_struct(columns)
+        ->(row) { struct.new(*cast_row(row, types, cast_indexes)) }
       end
     end
 
-    def build_read_models_from_arrays(records)
-      columns = records.columns
-      column_map = columns.each_with_index.to_h
-      rows = records.rows
+    def read_model_builder(columns, types, cast_indexes)
+      klass = @read_model_class
+      # The last column wins when names repeat, as with a Hash row.
+      column_index = columns.each_with_index.to_h
+      ivars = klass.attributes.filter_map do |attr_name, col_name|
+        idx = column_index[col_name]
+        [:"@#{attr_name}", idx] if idx
+      end
 
-      rows.map do |row_array|
-        obj = @read_model_class.allocate
-        @read_model_class.attributes.each do |attr_name, col_name|
-          idx = column_map[col_name]
-          obj.instance_variable_set(:"@#{attr_name}", row_array[idx]) if idx
-        end
+      lambda do |row|
+        values = cast_row(row, types, cast_indexes)
+        obj = klass.allocate
+        ivars.each { |ivar, idx| obj.instance_variable_set(ivar, values[idx]) }
         obj
       end
     end
 
-    def build_read_models_enumerator(records, yielder)
-      columns = records.columns
-      column_map = columns.each_with_index.to_h
-      records.rows.each do |row_array|
-        obj = @read_model_class.allocate
-        @read_model_class.attributes.each do |attr_name, col_name|
-          idx = column_map[col_name]
-          obj.instance_variable_set(:"@#{attr_name}", row_array[idx]) if idx
-        end
-        yielder << obj
+    # Copies the row so a result cached by ActiveRecord's query cache is never modified.
+    def cast_row(row, types, cast_indexes)
+      return row if cast_indexes.empty?
+
+      values = row.dup
+      cast_indexes.each { |i| values[i] = types[i].deserialize(values[i]) }
+      values
+    end
+
+    # Drivers already return strings for string columns; casting them again would only copy each value.
+    def passthrough_type?(type)
+      type.equal?(ActiveRecord::Type.default_value) || PLAIN_STRING_TYPES.include?(type.class)
+    end
+
+    # Casts values like ActiveRecord's pluck: the selected attribute's type, then the model attribute
+    # with the same name, then the type the database reported.
+    def result_types(columns, column_types)
+      projections = @selects + @aggregations.aggregations
+      positional = projections.size == columns.size ? projections : []
+      columns.each_with_index.map do |name, i|
+        attribute_type(positional[i]) ||
+          @model.attribute_types.fetch(name) { column_types[i] || ActiveRecord::Type.default_value }
       end
+    end
+
+    def load_attribute_types
+      @model.attribute_types
+      @selects.each { |node| attribute_type(node) }
+    end
+
+    def attribute_type(node)
+      node.type_caster if node.is_a?(Arel::Attributes::Attribute) && node.able_to_type_cast?
     end
 
     def result_struct(columns)
       struct_key = columns.map(&:to_s)
       @result_structs[struct_key] ||= Struct.new(*struct_key.map(&:to_sym))
-    end
-
-    def apply_distinct
-      @distinct_flag.apply_to(@query)
-    end
-
-    def apply_where_conditions
-      condition = @wheres.to_arel
-      @query.where(condition) if condition
-    end
-
-    def apply_joins
-      @joins.apply_to(@query)
-    end
-
-    def apply_group_and_having
-      @group_having.apply_to(@query)
-    end
-
-    def apply_order_conditions
-      @orders.apply_to(@query)
-    end
-
-    def apply_limit_and_offset
-      @limits.apply_to(@query)
     end
 
     def parse_select_field(field)
@@ -401,7 +356,7 @@ module SimpleQuery
         @arel_table[field]
       when String
         Arel.sql(field)
-      when Arel::Nodes::Node
+      when Arel::Nodes::Node, Arel::Attributes::Attribute
         field
       else
         raise ArgumentError, "Unsupported select field type: #{field.class}"
@@ -422,8 +377,8 @@ module SimpleQuery
     def method_missing(method_name, *args, **kwargs, &block)
       if (scope_block = find_scope(method_name))
         validate_scope_arity!(method_name, scope_block, scope_arguments_for_validation(scope_block, args, kwargs))
-        instance_exec(*args, **kwargs, &scope_block)
-        self
+        result = instance_exec(*args, **kwargs, &scope_block)
+        result.is_a?(Builder) && !result.equal?(self) ? result : dup
       else
         super
       end
