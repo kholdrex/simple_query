@@ -2,14 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## [0.7.0] - 2026-12-27
 
 ### Breaking
 - Requires Ruby 3.2+ and ActiveRecord 7.2+. Ruby 2.7–3.1 and ActiveRecord 7.0–7.1 are end-of-life; 0.6.0 is the last release that supports them.
+- Builders are immutable. Every chained method returns a new builder and leaves the receiver unchanged, so one base query can be branched safely. Previously `base.where(a: 1)` and `base.where(a: 2)` both modified `base`, and each branch ran with both conditions. Code that called chain methods only for their side effect must use the returned builder.
+- `simple_scope` uses the builder its body returns, like an ActiveRecord scope. A body with several statements must chain them (`where(a: 1).where(b: 2)`). A body that returns something other than a builder, such as `nil` from a skipped condition, leaves the query unchanged.
+- Result values are type cast like ActiveRecord's `pluck`: by the selected attribute's type, then by the model attribute with the same name, then by the type the database reports. Previously values came straight from the driver, so the same query returned different values per adapter; for example, SQLite returned `1` for booleans and strings for dates and times. `execute`, `lazy_execute`, `stream_each`, and read models all return the same cast values.
+- `stream_each` reads rows as arrays, like `execute`. Struct results with a repeated column name, such as `select("users.id", "companies.id")`, now raise `ArgumentError` in `stream_each` as they already did in `execute`, instead of keeping the last value. Alias repeated names; read models still take the last column with a repeated name.
 
 ### Changed
+- Plain string columns are returned as the driver gives them, without the extra copy `pluck` makes.
 - CI now tests Ruby 3.2, 3.3, 3.4, and 4.0 with ActiveRecord 7.2, 8.0, and 8.1.
 - Local development requires sqlite3 2.9.5+, which fixes a use-after-free.
+
+### Fixed
+- `select` accepts Arel attributes such as `Company.arel_table[:name]`; previously it raised `ArgumentError`.
 
 ## [0.6.0] - 2026-09-29
 

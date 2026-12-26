@@ -97,6 +97,38 @@ users.first
 
 `execute` returns an array of lightweight `Struct` objects unless you map the query to a custom read model.
 
+### Builders are immutable
+
+Every chained method returns a new builder and leaves the receiver unchanged, like an ActiveRecord relation. A base query can be shared and branched:
+
+```ruby
+base = User.simple_query.select(:id, :name).where(active: true)
+
+admins = base.where(admin: true).execute
+members = base.where(admin: false).execute
+everyone = base.execute
+```
+
+Keep the returned builder: `query.where(...)` on its own line does not change `query`.
+
+### Result types
+
+Values are type cast the same way as ActiveRecord's `pluck`, on every adapter:
+
+1. A selected Arel attribute, such as `:active` or `Company.arel_table[:name]`, uses that model attribute's type. This needs each `select` argument to produce exactly one column; if a string such as `"users.id, users.name"` or `"users.*"` expands to several, every column falls back to rule 2.
+2. Any other column uses the type of the model attribute with the same name, so `"users.active AS active"` is a boolean.
+3. Other columns, such as aggregates, use the type the database reports, or the driver's value when it reports none.
+
+```ruby
+row = User.simple_query.select(:active, :date_of_birth).execute.first
+row.active        # => true, also on SQLite and MySQL
+row.date_of_birth # => Thu, 17 May 1990
+```
+
+Plain string columns are returned as the driver gives them, without the extra copy that `pluck` makes. `stream_each`, `lazy_execute`, and read models return the same cast values as `execute`.
+
+Struct results need unique column names: alias repeated names, such as `"companies.id AS company_id"`. Read models take the last column with a repeated name.
+
 ## Conditions
 
 SimpleQuery accepts several condition styles.
@@ -260,7 +292,7 @@ User.simple_query
     .execute
 ```
 
-`select` accepts symbols, SQL strings, and Arel nodes. SQL strings are inserted as SQL fragments, so keep them trusted.
+`select` accepts symbols, SQL strings, Arel attributes such as `Company.arel_table[:name]`, and other Arel nodes. SQL strings are inserted as SQL fragments, so keep them trusted.
 
 `order` accepts a hash of column names to directions, such as `order(created_at: :desc)`.
 
@@ -361,7 +393,23 @@ class User < ActiveRecord::Base
 end
 ```
 
-Scopes are evaluated in the context of the SimpleQuery builder and can be chained with the normal DSL:
+Scopes are evaluated in the context of the SimpleQuery builder. As with ActiveRecord scopes, the builder the body returns is the result, so a body with several steps chains them; a body that returns anything else, such as `nil` from a skipped condition, leaves the query unchanged:
+
+```ruby
+class User < ActiveRecord::Base
+  include SimpleQuery
+
+  simple_scope :active_admins do
+    where(active: true).where(admin: true)
+  end
+
+  simple_scope :admins_if do |only_admins|
+    where(admin: true) if only_admins
+  end
+end
+```
+
+Scopes can be chained with the normal DSL:
 
 ```ruby
 User.simple_query
@@ -405,7 +453,7 @@ end
 Adapter behavior:
 
 - PostgreSQL: uses a server-side cursor with `DECLARE` / `FETCH`; `batch_size` must be a positive integer and controls the number of rows fetched per cursor read
-- MySQL: uses `mysql2` streaming with `stream: true`, `cache_rows: false`, and `as: :hash`; `batch_size` is validated as a positive integer for API symmetry, but mysql2 streams rows directly and does not expose a SimpleQuery-controlled batch size
+- MySQL: uses `mysql2` streaming with `stream: true`, `cache_rows: false`, and `as: :array`, after loading the model's schema so no second query runs while rows are streaming; `batch_size` is validated as a positive integer for API symmetry, but mysql2 streams rows directly and does not expose a SimpleQuery-controlled batch size
 - Other adapters: `stream_each` raises `SimpleQuery::UnsupportedAdapterError` with the current adapter name
 
 Failure behavior:

@@ -21,8 +21,10 @@ RSpec.describe SimpleQuery::Stream::MysqlStream do
       ActiveRecord::Base.connection
     end
 
-    def build_row_object_mysql(row)
-      { "mocked_mysql" => row }
+    def load_attribute_types; end
+
+    def record_builder(columns)
+      ->(row) { { "mocked_mysql" => columns.zip(row).to_h } }
     end
   end
   # rubocop:enable Lint/ConstantDefinitionInBlock
@@ -34,10 +36,11 @@ RSpec.describe SimpleQuery::Stream::MysqlStream do
   describe "#stream_each_mysql" do
     it "queries with stream: true, yields each row" do
       allow(ActiveRecord::Base).to receive_message_chain(:connection, :raw_connection).and_return(conn)
-      expect(conn).to receive(:query).with("SELECT * FROM users", stream: true, cache_rows: false, as: :hash)
+      expect(conn).to receive(:query).with("SELECT * FROM users", stream: true, cache_rows: false, as: :array)
                                      .and_return(mysql_result)
 
-      allow(mysql_result).to receive(:each).and_yield({ "id" => 1 }).and_yield({ "id" => 2 })
+      allow(mysql_result).to receive(:fields).and_return(["id"])
+      allow(mysql_result).to receive(:each).and_yield([1]).and_yield([2])
       allow(mysql_result).to receive(:free)
 
       rows = []
@@ -50,10 +53,11 @@ RSpec.describe SimpleQuery::Stream::MysqlStream do
 
     it "propagates row processing errors" do
       allow(ActiveRecord::Base).to receive_message_chain(:connection, :raw_connection).and_return(conn)
-      expect(conn).to receive(:query).with("SELECT * FROM users", stream: true, cache_rows: false, as: :hash)
+      expect(conn).to receive(:query).with("SELECT * FROM users", stream: true, cache_rows: false, as: :array)
                                      .and_return(mysql_result)
 
-      allow(mysql_result).to receive(:each).and_yield({ "id" => 1 })
+      allow(mysql_result).to receive(:fields).and_return(["id"])
+      allow(mysql_result).to receive(:each).and_yield([1])
       expect(mysql_result).to receive(:free)
 
       expect do
@@ -64,7 +68,8 @@ RSpec.describe SimpleQuery::Stream::MysqlStream do
     it "frees the result when the caller breaks out early" do
       allow(ActiveRecord::Base).to receive_message_chain(:connection, :raw_connection).and_return(conn)
       allow(conn).to receive(:query).and_return(mysql_result)
-      allow(mysql_result).to receive(:each).and_yield({ "id" => 1 }).and_yield({ "id" => 2 })
+      allow(mysql_result).to receive(:fields).and_return(["id"])
+      allow(mysql_result).to receive(:each).and_yield([1]).and_yield([2])
       expect(mysql_result).to receive(:free)
 
       builder.stream_each_mysql { |_record| break }

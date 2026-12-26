@@ -9,6 +9,11 @@ module SimpleQuery
       @orders = []
     end
 
+    def initialize_copy(source)
+      super
+      @orders = @orders.dup
+    end
+
     def add(order_conditions)
       order_conditions.each do |field, direction|
         validate_order_direction(direction)

@@ -17,6 +17,11 @@ module SimpleQuery
       @conditions = []
     end
 
+    def initialize_copy(source)
+      super
+      @conditions = @conditions.dup
+    end
+
     def add(condition)
       parsed_conditions = parse_condition(condition)
       @conditions.concat(parsed_conditions)

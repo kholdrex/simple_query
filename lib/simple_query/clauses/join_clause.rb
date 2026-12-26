@@ -8,6 +8,11 @@ module SimpleQuery
       @joins = []
     end
 
+    def initialize_copy(source)
+      super
+      @joins = @joins.dup
+    end
+
     def add(table1, table2, foreign_key:, primary_key:, join_type: :inner)
       @joins << {
         table1: to_arel_table(table1),

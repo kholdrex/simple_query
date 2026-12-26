@@ -11,6 +11,12 @@ module SimpleQuery
       @having_conditions = []
     end
 
+    def initialize_copy(source)
+      super
+      @group_fields = @group_fields.dup
+      @having_conditions = @having_conditions.dup
+    end
+
     def add_group(*fields)
       @group_fields.concat(fields.map { |f| @table[f] })
     end

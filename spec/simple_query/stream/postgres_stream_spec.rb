@@ -21,8 +21,12 @@ RSpec.describe SimpleQuery::Stream::PostgresStream do
       ActiveRecord::Base.connection
     end
 
-    def build_row_object(row)
-      { "mocked" => row }
+    def record_builder(columns, _column_types)
+      ->(row) { { "mocked" => columns.zip(row).to_h } }
+    end
+
+    def postgres_column_types(_res)
+      []
     end
   end
   # rubocop:enable Lint/ConstantDefinitionInBlock
@@ -42,7 +46,8 @@ RSpec.describe SimpleQuery::Stream::PostgresStream do
         .ordered
 
       fetch_result1 = double("PGResult", ntuples: 2)
-      allow(fetch_result1).to receive(:each).and_yield("row1").and_yield("row2")
+      allow(fetch_result1).to receive(:fields).and_return(["name"])
+      allow(fetch_result1).to receive(:each_row).and_yield(["row1"]).and_yield(["row2"])
 
       fetch_result2 = double("PGResult", ntuples: 0)
 
@@ -59,7 +64,7 @@ RSpec.describe SimpleQuery::Stream::PostgresStream do
         rows << record
       end
 
-      expect(rows).to eq([{ "mocked" => "row1" }, { "mocked" => "row2" }])
+      expect(rows).to eq([{ "mocked" => { "name" => "row1" } }, { "mocked" => { "name" => "row2" } }])
     end
 
     it "rejects invalid direct PostgreSQL batch sizes before opening a cursor" do
@@ -148,7 +153,8 @@ RSpec.describe SimpleQuery::Stream::PostgresStream do
         .ordered
 
       fetch_result = double("PGResult", ntuples: 1)
-      allow(fetch_result).to receive(:each).and_yield("row1")
+      allow(fetch_result).to receive(:fields).and_return(["name"])
+      allow(fetch_result).to receive(:each_row).and_yield(["row1"])
 
       expect(conn).to receive(:exec).with("FETCH 100 FROM simple_query_cursor_#{builder.object_id}")
                                     .ordered.and_return(fetch_result)
@@ -179,7 +185,8 @@ RSpec.describe SimpleQuery::Stream::PostgresStream do
     it "does not roll back a caller transaction when row processing fails" do
       allow(conn).to receive(:transaction_status).and_return(2)
       fetch_result = double("PGResult", ntuples: 1)
-      allow(fetch_result).to receive(:each).and_yield("row1")
+      allow(fetch_result).to receive(:fields).and_return(["name"])
+      allow(fetch_result).to receive(:each_row).and_yield(["row1"])
 
       expect(conn).to receive(:exec).with(/DECLARE simple_query_cursor_\d+/).ordered
       expect(conn).to receive(:exec).with(/FETCH 100/).ordered.and_return(fetch_result)
@@ -195,7 +202,8 @@ RSpec.describe SimpleQuery::Stream::PostgresStream do
 
     it "closes the cursor and ends its transaction when the caller breaks out early" do
       fetch_result = double("PGResult", ntuples: 2)
-      allow(fetch_result).to receive(:each).and_yield("row1").and_yield("row2")
+      allow(fetch_result).to receive(:fields).and_return(["name"])
+      allow(fetch_result).to receive(:each_row).and_yield(["row1"]).and_yield(["row2"])
 
       expect(conn).to receive(:exec).with("BEGIN").ordered
       expect(conn).to receive(:exec).with(/DECLARE simple_query_cursor_\d+/).ordered

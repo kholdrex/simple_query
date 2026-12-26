@@ -10,6 +10,7 @@ module SimpleQuery
         validate_postgres_stream_batch_size!(batch_size)
 
         select_sql = cached_sql
+        build = nil
 
         conn = connection.raw_connection
         cursor_name = "simple_query_cursor_#{object_id}"
@@ -29,10 +30,8 @@ module SimpleQuery
             res = conn.exec("FETCH #{batch_size} FROM #{cursor_name}")
             break if res.ntuples.zero?
 
-            res.each do |pg_row|
-              record = build_row_object(pg_row)
-              block.call(record)
-            end
+            build ||= record_builder(res.fields, postgres_column_types(res))
+            res.each_row { |row| block.call(build.call(row)) }
           end
 
           cursor_close_started = true
@@ -74,19 +73,9 @@ module SimpleQuery
         nil
       end
 
-      def build_row_object(pg_row)
-        if @read_model_class
-          obj = @read_model_class.allocate
-          @read_model_class.attributes.each do |attr_name, col_name|
-            obj.instance_variable_set(:"@#{attr_name}", pg_row[col_name])
-          end
-          obj
-        else
-          columns = pg_row.keys
-          values = columns.map { |k| pg_row[k] }
-          struct = result_struct(columns)
-          struct.new(*values)
-        end
+      # The types ActiveRecord's own PostgreSQL results carry, so aggregates and expressions cast as in execute.
+      def postgres_column_types(res)
+        Array.new(res.nfields) { |i| connection.send(:get_oid_type, res.ftype(i), res.fmod(i), res.fname(i)) }
       end
     end
   end
