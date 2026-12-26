@@ -125,7 +125,7 @@ row.active        # => true, also on SQLite and MySQL
 row.date_of_birth # => Thu, 17 May 1990
 ```
 
-Plain string columns are returned as the driver gives them, without the extra copy that `pluck` makes. `stream_each`, `lazy_execute`, and read models return the same cast values as `execute`.
+String values in string columns are returned as the driver gives them, without the extra copy that `pluck` makes; other values in those columns are cast to strings. `stream_each`, `lazy_execute`, and read models return the same cast values as `execute`.
 
 Struct results need unique column names: alias repeated names, such as `"companies.id AS company_id"`. Read models take the last column with a repeated name.
 

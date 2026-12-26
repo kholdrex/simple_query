@@ -284,17 +284,16 @@ module SimpleQuery
     # Returns a callable that turns one row array into a result object. Types and the result class are
     # resolved once per result set, so each row only pays for the casts it needs.
     def record_builder(columns, column_types = {})
-      types = result_types(columns, column_types)
-      cast_indexes = types.each_index.reject { |i| passthrough_type?(types[i]) }
+      casts = column_casts(result_types(columns, column_types))
       if @read_model_class
-        read_model_builder(columns, types, cast_indexes)
+        read_model_builder(columns, casts)
       else
         struct = result_struct(columns)
-        ->(row) { struct.new(*cast_row(row, types, cast_indexes)) }
+        ->(row) { struct.new(*cast_row(row, casts)) }
       end
     end
 
-    def read_model_builder(columns, types, cast_indexes)
+    def read_model_builder(columns, casts)
       klass = @read_model_class
       # The last column wins when names repeat, as with a Hash row.
       column_index = columns.each_with_index.to_h
@@ -304,25 +303,34 @@ module SimpleQuery
       end
 
       lambda do |row|
-        values = cast_row(row, types, cast_indexes)
+        values = cast_row(row, casts)
         obj = klass.allocate
         ivars.each { |ivar, idx| obj.instance_variable_set(ivar, values[idx]) }
         obj
       end
     end
 
-    # Copies the row so a result cached by ActiveRecord's query cache is never modified.
-    def cast_row(row, types, cast_indexes)
-      return row if cast_indexes.empty?
+    # [index, type, plain_string] for every column that may need a cast. Drivers already return
+    # strings for string columns, so plain string types only cast values that are not strings yet.
+    def column_casts(types)
+      types.each_with_index.filter_map do |type, i|
+        next if type.equal?(ActiveRecord::Type.default_value)
 
-      values = row.dup
-      cast_indexes.each { |i| values[i] = types[i].deserialize(values[i]) }
-      values
+        [i, type, PLAIN_STRING_TYPES.include?(type.class)]
+      end
     end
 
-    # Drivers already return strings for string columns; casting them again would only copy each value.
-    def passthrough_type?(type)
-      type.equal?(ActiveRecord::Type.default_value) || PLAIN_STRING_TYPES.include?(type.class)
+    # Copies the row before the first cast so a result cached by ActiveRecord's query cache is never modified.
+    def cast_row(row, casts)
+      values = row
+      casts.each do |i, type, plain_string|
+        value = row[i]
+        next if plain_string && (value.nil? || value.is_a?(::String))
+
+        values = row.dup if values.equal?(row)
+        values[i] = type.deserialize(value)
+      end
+      values
     end
 
     # Casts values like ActiveRecord's pluck: the selected attribute's type, then the model attribute
