@@ -728,6 +728,12 @@ RSpec.describe SimpleQuery::Builder do
       expect(streamed).to eq([true])
     end
 
+    it "casts non-string values selected under a string attribute's name" do
+      row = User.simple_query.select("123 AS name").where(id: jane.id).execute.first
+
+      expect(row.name).to eq("123")
+    end
+
     it "casts aliased SQL selects that match a model attribute by name" do
       row = User.simple_query.select("users.active AS active").where(id: jane.id).execute.first
 

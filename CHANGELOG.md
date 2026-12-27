@@ -12,7 +12,7 @@ All notable changes to this project are documented in this file.
 - `stream_each` reads rows as arrays, like `execute`. Struct results with a repeated column name, such as `select("users.id", "companies.id")`, now raise `ArgumentError` in `stream_each` as they already did in `execute`, instead of keeping the last value. Alias repeated names; read models still take the last column with a repeated name.
 
 ### Changed
-- Plain string columns are returned as the driver gives them, without the extra copy `pluck` makes.
+- String values in string columns are returned as the driver gives them, without the extra copy `pluck` makes; other values in those columns, such as `select("123 AS name")`, are cast to strings.
 - CI now tests Ruby 3.2, 3.3, 3.4, and 4.0 with ActiveRecord 7.2, 8.0, and 8.1.
 - Local development requires sqlite3 2.9.5+, which fixes a use-after-free.
 
